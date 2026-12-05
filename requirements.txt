@@ -1,0 +1,12 @@
+# Same TensorFlow and Keras versions the models were trained with in Colab (see rule.json of final_v1),
+# so the site gives exactly the scores the notebooks gave. Tested together on Python 3.13 / Linux.
+tensorflow-cpu==2.21.0
+keras==3.13.2
+streamlit==1.68.0
+huggingface_hub==2.6.0
+opencv-python-headless==5.0.0.93
+numpy==2.5.3
+pandas==3.0.5
+pillow==13.0.0
+matplotlib==3.11.2
+h5py==3.14.0
