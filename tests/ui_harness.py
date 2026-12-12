@@ -18,6 +18,17 @@ models.load_rule = lambda d: ({'rule': RULE, 'settings': CFG, 'models': ['f1', '
 models.model_paths = lambda *a, **k: ['f1', 'f2']
 Ensemble.from_files = classmethod(lambda cls, paths, cfg: cls([brightness_fn, brightness_fn], cfg))
 
+# A fake Box (tests/fake_box.py) instead of the real one
+import fake_box  # noqa: E402
+import snpl_app.box as box_mod  # noqa: E402
+if not hasattr(box_mod.BoxClient, '_real_init'):
+    box_mod.BoxClient._real_init = box_mod.BoxClient.__init__
+
+    def _fake_init(self, client_id, client_secret, session=None, sleep=None):
+        box_mod.BoxClient._real_init(self, client_id, client_secret, session=session or fake_box.SHARED,
+                                     sleep=lambda s: None)
+    box_mod.BoxClient.__init__ = _fake_init
+
 # Optional test switches (the real functions are put back first, because modules stay loaded between tests)
 if not hasattr(models, '_real'):
     models._real = {'load_check': models.load_check, 'verify_model': models.verify_model}

@@ -164,7 +164,7 @@ results.csv             one row per file with the model's score and pile
 
 def results_csv(df):
     cols = ['rel', 'media', 'pile', 'score', 'zoom', 'frames', 'best_frame_sec', 'true_label', 'group',
-            'seen_in_training', 'error']
+            'seen_in_training', 'error'] + (['box_link'] if 'box_link' in df.columns else [])
     df = df.assign(seen_in_training=df['seen_in_training'] if 'seen_in_training' in df.columns else False)
     out = df[cols].rename(columns={'rel': 'file', 'pile': 'model_says', 'score': 'bird_score',
                                    'zoom': 'zoom_score', 'best_frame_sec': 'video_second_used',

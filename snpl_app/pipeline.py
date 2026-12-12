@@ -52,15 +52,20 @@ def estimate_seconds(files, sec_per_photo=2.0, sec_per_video=30.0):
     return n_img * sec_per_photo + (len(files) - n_img) * sec_per_video
 
 
-def run_folder(ens, rule, files, cache: ScoreCache, sig, thumbs_dir, every_sec=1.0, max_frames=120, progress=None):
+def run_folder(ens, rule, files, cache: ScoreCache, sig, thumbs_dir, every_sec=1.0, max_frames=120, progress=None,
+               fetch=None, release=None, on_row=None):
     """Score every MediaFile with `rule` (the "rule" dict of rule.json).
 
     progress(done, total, name, seconds_left) is called after every file.
+    For files that live elsewhere (Box): fetch(f) puts the file at f.path before it is scored, on_row(row) is
+    called with each finished row (it may raise to stop the run), and release(f) frees the local copy after.
     """
     rows, t0 = [], time.time()
     for n, f in enumerate(files, 1):
         err, res, md5 = '', None, ''
         try:
+            if fetch:
+                fetch(f)
             md5 = file_md5(f.path)
             vopts = f'{every_sec}:{max_frames}' if f.media == 'video' else ''
             key = cache.key(sig, md5, '', f.media, vopts)
@@ -78,6 +83,10 @@ def run_folder(ens, rule, files, cache: ScoreCache, sig, thumbs_dir, every_sec=1
                      'score': _f(res.get('score')), 'zoom': _f(res.get('zoom')), 'folder': res.get('folder', ''),
                      'frames': res.get('frames', 0), 'best_frame_sec': _f(res.get('best_frame_sec')),
                      'error': err, 'path': f.path, 'thumb': thumb})
+        if on_row:
+            on_row(rows[-1])
+        if release:
+            release(f)
         if progress:
             progress(n, len(files), f.name, (time.time() - t0) / n * (len(files) - n))
     return pd.DataFrame(rows)

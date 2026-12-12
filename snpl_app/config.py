@@ -18,6 +18,11 @@ DEFAULTS = {
     # Videos: one frame every VIDEO_EVERY_SEC seconds, at most VIDEO_MAX_FRAMES frames
     'VIDEO_EVERY_SEC': '1.0',
     'VIDEO_MAX_FRAMES': '120',
+    # Box (optional). With BOX_CLIENT_ID and BOX_CLIENT_SECRET set, staff can sort Box folders directly.
+    'BOX_CLIENT_ID': '',
+    'BOX_CLIENT_SECRET': '',
+    'BOX_REDIRECT_URI': '',                  # the site's address, e.g. https://snowy-plover-sorter.streamlit.app
+    'TIMEZONE': 'America/Denver',            # for the date in the name of the results folder
 }
 
 

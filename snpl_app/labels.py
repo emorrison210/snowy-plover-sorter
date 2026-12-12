@@ -20,7 +20,7 @@ EMPTY_WORDS = {'empty', 'empties', 'no_bird', 'nobird', 'no_birds', 'negative', 
                'false', 'no', 'n'}
 BIRD_WORDS = {'non_empty', 'nonempty', 'non-empty', 'not_empty', 'bird', 'birds', 'positive', 'pos', 'yes',
               'y', '1', 'true', 'keep', 'animal', 'plover', 'plovers', 'present'}
-OUTPUT_FOLDER_RE = re.compile(r'^(sorted_|confusion_)', re.IGNORECASE)
+OUTPUT_FOLDER_RE = re.compile(r'^(sorted_|confusion_|plover_sorted_)', re.IGNORECASE)   # earlier results, never re-sorted
 
 
 @dataclass

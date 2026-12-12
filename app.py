@@ -1,10 +1,12 @@
 """Snowy Plover photo sorter: a website for staff.
 
-1. Upload photos and videos (a folder or a zip) and see them as a folder tree.
+1. Open a Box folder (from Box's Integrations menu or by signing in with Box here), or upload photos and
+   videos (a folder or a zip), and see them as a folder tree.
 2. Choose one folder to check.
 3. The model sorts every file into Bird / Unsure / Empty. If the folder already has true labels
    (empty / non_empty subfolders or a spreadsheet), it also shows the confusion matrix.
-4. Download everything sorted into folders (and into TP / TN / FP / FN when labels exist).
+4. Box: the sorted copies and a results spreadsheet are saved in a new folder in Box.
+   Upload: download everything sorted into folders (and into TP / TN / FP / FN when labels exist).
 """
 import os
 import shutil
@@ -15,6 +17,9 @@ import pandas as pd
 import streamlit as st
 
 from snpl_app import config
+from snpl_app.box import (FOLDER_LINK, BoxClient, BoxError, authorize_url, check_state, folder_id_from_text, friendly,
+                          make_state)
+from snpl_app.box_job import BoxJob, mirror_folder
 from snpl_app.labels import (_norm, all_files, csv_files, detect_csv_labels, files_from_csv, files_from_subfolders,
                              guess_filename_column, guess_label_column, guess_subfolders, guess_values, read_csv,
                              subfolder_names)
@@ -69,6 +74,15 @@ def score_cache():
 
 loader = model_loader()
 
+BOX_ID, BOX_SECRET = config.get('BOX_CLIENT_ID'), config.get('BOX_CLIENT_SECRET')
+BOX_ON = bool(BOX_ID and BOX_SECRET)
+
+
+@st.cache_resource(show_spinner=False)
+def box_jobs():
+    """Box sorting jobs of everyone using the site, so a job keeps going (and can be found again) after its page closes."""
+    return {}
+
 
 # ----------------------------------------------------------------------------
 # This visitor's own folder on the server
@@ -88,9 +102,24 @@ def has_upload():
 
 def forget_everything():
     shutil.rmtree(SESSION, ignore_errors=True)
-    for k in ('result', 'chosen'):
+    for k in ('result', 'chosen', 'source', 'box_job', 'box_pending'):
         ss.pop(k, None)
     ss.uploader += 1
+
+
+def job_key(folder_id):
+    user = (ss.get('box').user or {}).get('id', '?') if ss.get('box') else '?'
+    return f'{user}:{folder_id}'
+
+
+def open_box_folder(folder_id):
+    """Read a Box folder's layout onto the server and make it the folder to sort."""
+    shutil.rmtree(os.path.join(SESSION, 'box'), ignore_errors=True)
+    for k in ('result', 'box_job'):
+        ss.pop(k, None)
+    with st.spinner('Reading the folder from Box…'):
+        src = mirror_folder(ss.box, folder_id, os.path.join(SESSION, 'box'))
+    ss.source = {'kind': 'box', **src}
 
 
 def plural(n, word, many=None):
@@ -153,9 +182,10 @@ def gallery(rows, key, per_page=24, ncols=4):
 # Page
 # ----------------------------------------------------------------------------
 st.title('🐦 Snowy Plover photo sorter')
-st.markdown('Upload photos and videos from a trail camera. A computer model checks each one for birds and sorts '
-            'them into **Bird**, **Unsure** and **Empty**, so you only need to look at the ones that might '
-            'have a bird.')
+st.markdown(('Choose a folder of trail-camera photos and videos in Box, or upload them from your computer. '
+             if BOX_ON else 'Upload photos and videos from a trail camera. ') +
+            'A computer model checks each one for birds and sorts them into **Bird**, **Unsure** and **Empty**, so you '
+            'only need to look at the ones that might have a bird.')
 with st.expander('How does it work?'):
     st.markdown(
         '- The model was trained on labeled Snowy Plover trail-camera photos from the Great Salt Lake.\n'
@@ -168,12 +198,107 @@ with st.expander('How does it work?'):
         '- If your photos are already sorted by a person (folders named **empty** and **non_empty**, or a '
         'spreadsheet with labels), the site also shows how often the model agreed with that person.\n'
         '- Your files are only used for sorting. They are deleted from the server within '
-        f"{config.get('DELETE_AFTER_HOURS')} hours, or right away when you click **Delete my files**.")
+        f"{config.get('DELETE_AFTER_HOURS')} hours, or right away when you click **Delete my files**."
+        + ('\n- **Box:** the site uses your own Box permissions. It reads the photos from Box and saves sorted '
+           '*copies* in a new folder **plover_sorted_…** inside the folder you chose; the originals are never moved '
+           'or changed. Each photo is deleted from the server as soon as it has been checked.' if BOX_ON else ''))
 
-# ---------------------------------------------------------------- 1. Upload
-st.header('1. Upload your photos')
-if not has_upload():
-    tab_folder, tab_files = st.tabs(['📁 Upload a folder', '🗜️ Upload a zip file or single files'])
+# ---------------------------------------------------------------- Coming back from Box
+qp = st.query_params
+if BOX_ON and (qp.get('auth_code') or (qp.get('code') and qp.get('state'))):
+    code = qp.get('auth_code') or qp.get('code')
+    pending = qp.get('box_item', '')
+    state = qp.get('state', '')
+    st.query_params.clear()                    # a code works once; never reuse it on a rerun
+    try:
+        if state:
+            pending = check_state(BOX_SECRET, state)
+        client = BoxClient(BOX_ID, BOX_SECRET)
+        client.sign_in(code)
+        ss.box = client
+        forget_everything()
+        ss.box_pending = pending
+    except BoxError as e:
+        ss.box_signin_error = friendly(e)
+        if e.code == 'invalid_grant':
+            ss.box_signin_error = ('The link from Box expired before the site was ready (this happens when the site '
+                                   'has been asleep). Please click **Sign in with Box** below.')
+        ss.box_pending = pending
+
+# ---------------------------------------------------------------- 1. Photos
+st.header('1. Choose your photos')
+source = ss.get('source')
+if source is None and has_upload():
+    source = ss.source = {'kind': 'upload'}
+if source is None and BOX_ON and ss.get('box') and ss.get('box_pending'):
+    pending = ss.pop('box_pending')
+    try:
+        open_box_folder(pending)
+        st.rerun()
+    except BoxError as e:
+        st.error(friendly(e))
+if source is None:
+    if BOX_ON:
+        tab_box, tab_folder, tab_files = st.tabs(['📦 A folder in Box', '📁 Upload a folder from my computer',
+                                                  '🗜️ Upload a zip file or single files'])
+        with tab_box:
+            if ss.get('box_signin_error'):
+                st.warning(ss.pop('box_signin_error'))
+            if not ss.get('box'):
+                st.markdown('Sort photos that are already in Box. Nothing is downloaded to your computer: the site '
+                            'reads the photos from Box and saves the sorted copies in a new folder next to them.')
+                redirect = config.get('BOX_REDIRECT_URI')
+                st.link_button('🔑 Sign in with Box', authorize_url(BOX_ID, redirect, make_state(BOX_SECRET, ss.get('box_pending', ''))),
+                               type='primary')
+                st.caption('Opens Box in a new tab; after you allow access you come back to this site there. '
+                           'Or, in Box itself, click **⋯** next to a folder → **Integrations** → **Sort plover photos**.')
+            else:
+                me = ss.box.user or {}
+                c1, c2 = st.columns([3, 1])
+                c1.caption(f"Signed in to Box as **{me.get('name', '?')}** ({me.get('login', '')})")
+                if c2.button('Sign out of Box', width='stretch'):
+                    ss.box = None
+                    st.rerun()
+                link = st.text_input('Paste a link to a Box folder', placeholder='https://app.box.com/folder/123456789',
+                                     help='Open the folder in Box and copy the address from the browser.')
+                if link:
+                    fid = folder_id_from_text(link)
+                    if not fid:
+                        st.error('That does not look like a Box folder link (it should contain /folder/ and a number).')
+                    elif st.button('📂 Use this folder', type='primary'):
+                        try:
+                            open_box_folder(fid)
+                            st.rerun()
+                        except BoxError as e:
+                            st.error(friendly(e))
+                st.markdown('**Or find the folder:**')
+                cur = ss.setdefault('box_browse', ['0'])
+                try:
+                    here = ss.box.folder(cur[-1])
+                    subs_box = ss.box.subfolders(cur[-1])
+                except BoxError as e:
+                    st.error(friendly(e))
+                    here, subs_box = {'name': '?', 'path_collection': {'entries': []}}, []
+                path = ' / '.join([p['name'] for p in here.get('path_collection', {}).get('entries', [])] + [here['name']])
+                st.caption(f'📂 {path}')
+                c1, c2, c3 = st.columns([3, 1, 1])
+                names = {e['id']: e['name'] for e in subs_box}
+                pick = c1.selectbox('Folders here', [''] + list(names), format_func=lambda i: names.get(i, '— choose a folder —'),
+                                    label_visibility='collapsed')
+                if c2.button('Open', disabled=not pick, width='stretch'):
+                    cur.append(pick)
+                    st.rerun()
+                if c3.button('⬆️ Up', disabled=len(cur) == 1, width='stretch'):
+                    cur.pop()
+                    st.rerun()
+                if cur[-1] != '0' and st.button(f"📂 Sort the folder “{here['name']}”", type='primary'):
+                    try:
+                        open_box_folder(cur[-1])
+                        st.rerun()
+                    except BoxError as e:
+                        st.error(friendly(e))
+    else:
+        tab_folder, tab_files = st.tabs(['📁 Upload a folder', '🗜️ Upload a zip file or single files'])
     with tab_folder:
         picked_dir = st.file_uploader('Choose the folder with your photos (subfolders are included)',
                                       type=PHOTO_TYPES + VIDEO_TYPES + ['csv'], accept_multiple_files='directory',
@@ -193,21 +318,38 @@ if not has_upload():
                     st.warning(f'Could not open {f.name}: {e}')
         ss.uploader += 1          # empties the upload box, which frees the server's memory
         ss.pop('result', None)
+        ss.source = {'kind': 'upload'}
         st.rerun()
-    st.caption('Tip: uploading a folder keeps its subfolders. A zip file works too. Supported: '
-               'JPG/PNG/TIFF photos, AVI/MP4/MOV videos, and CSV spreadsheets.')
+    for t in (tab_folder, tab_files):
+        t.caption('Tip: uploading a folder keeps its subfolders. A zip file works too. Supported: '
+                  'JPG/PNG/TIFF photos, AVI/MP4/MOV videos, and CSV spreadsheets.')
     st.stop()
 
-root = collapse_single_folder(UPLOAD)
-tree = build_tree(root, os.path.basename(root) if root != UPLOAD else 'Your upload')
-c1, c2 = st.columns([3, 1])
-c1.success(f'✅ Uploaded {describe(sum(n.n_images for n in flatten(tree)), sum(n.n_videos for n in flatten(tree)))}.')
-if c2.button('🗑️ Delete my files and start over', width='stretch'):
-    forget_everything()
-    st.rerun()
-if tree.total_media == 0:
-    st.error('No photos or videos were found in what you uploaded. Please try again.')
-    st.stop()
+IN_BOX = source['kind'] == 'box'
+if IN_BOX:
+    root = source['root']
+    tree = build_tree(root, source['name'])
+    c1, c2 = st.columns([3, 1])
+    c1.success(f"📦 Box folder **{source['name']}**: "
+               f"{describe(sum(n.n_images for n in flatten(tree)), sum(n.n_videos for n in flatten(tree)))}. "
+               f"[Open it in Box]({FOLDER_LINK.format(source['id'])})")
+    if c2.button('📂 Choose a different folder', width='stretch'):
+        forget_everything()
+        st.rerun()
+    if tree.total_media == 0:
+        st.error('No photos or videos were found in this Box folder.')
+        st.stop()
+else:
+    root = collapse_single_folder(UPLOAD)
+    tree = build_tree(root, os.path.basename(root) if root != UPLOAD else 'Your upload')
+    c1, c2 = st.columns([3, 1])
+    c1.success(f'✅ Uploaded {describe(sum(n.n_images for n in flatten(tree)), sum(n.n_videos for n in flatten(tree)))}.')
+    if c2.button('🗑️ Delete my files and start over', width='stretch'):
+        forget_everything()
+        st.rerun()
+    if tree.total_media == 0:
+        st.error('No photos or videos were found in what you uploaded. Please try again.')
+        st.stop()
 
 # ---------------------------------------------------------------- 2. Choose a folder
 st.header('2. Choose which folder to check')
@@ -293,13 +435,13 @@ elif use == 'csv':
             f'{", ".join(bird_vals)} = bird, {", ".join(empty_vals)} = empty). After sorting, the site will show '
             'how often the model agreed.')
     if missing:
-        notes.append(f'{plural(len(missing), "file")} listed in the spreadsheet were not uploaded '
+        notes.append(f'{plural(len(missing), "file")} listed in the spreadsheet are not in this folder '
                      f'(for example {", ".join(missing[:3])}).')
 else:
     files = all_files(folder)
     st.info('These photos have not been sorted by a person, so the site will just sort them. '
             '(To also check the model\'s accuracy, put photos in two folders named **empty** and **non_empty** '
-            'and upload the parent folder.)')
+            + ('and choose the folder that holds them.)' if IN_BOX else 'and upload the parent folder.)'))
 
 n_unlabeled = sum(f.truth is None for f in files)
 if use != 'none' and n_unlabeled:
@@ -316,36 +458,91 @@ if not files:
 
 n_img = sum(f.media == 'image' for f in files)
 wait = estimate_seconds(files) + (0 if loader['done'].is_set() else 90)
-st.markdown(f'Ready to check **{describe(n_img, len(files) - n_img)}**. This takes about **{fmt_time(wait)}**. '
-            'Keep this page open while it works (you can use other tabs).')
 run_key = (folder, use, tuple((f.rel, f.truth) for f in files))
-start = st.button('🔍 Sort my photos', type='primary', width='stretch')
 
-if start:
-    with st.status('Sorting your photos…', expanded=True) as status:
-        if not loader['done'].is_set():
-            status.write('Getting the model ready (only needed once after the site wakes up)…')
-            loader['done'].wait()
-        if loader['error']:
-            status.update(label='The model could not be loaded', state='error')
-            if isinstance(loader['error'], WrongModelError):
-                st.error('The site is set up with the wrong model files, so it will not sort photos. '
-                         'Please tell the site administrator.\n\n' f"Details: {loader['error']}")
+
+def model_or_stop(status):
+    if not loader['done'].is_set():
+        status.write('Getting the model ready (only needed once after the site wakes up)…')
+        loader['done'].wait()
+    if loader['error']:
+        status.update(label='The model could not be loaded', state='error')
+        if isinstance(loader['error'], WrongModelError):
+            st.error('The site is set up with the wrong model files, so it will not sort photos. '
+                     'Please tell the site administrator.\n\n' f"Details: {loader['error']}")
+        else:
+            st.error('Sorry, the sorting model could not be loaded. Please tell the site administrator.\n\n'
+                     f"`{type(loader['error']).__name__}: {loader['error']}`")
+        st.stop()
+    return loader['rule']
+
+
+if IN_BOX:
+    target_id = source['folders'][os.path.normpath(folder)]
+    jobs = box_jobs()
+    key = job_key(target_id)
+    if 'box_job' not in ss and key in jobs and jobs[key].status == 'running':
+        ss.box_job = key                       # a sort of this folder is already running (page reopened)
+    st.markdown(f'Ready to check **{describe(n_img, len(files) - n_img)}**. This takes about **{fmt_time(wait)}**. '
+                'It runs on the server and saves the results in a new folder **plover_sorted_…** inside this Box folder, '
+                'so you can close this page and come back later.')
+    start = st.button('🔍 Sort this Box folder', type='primary', width='stretch', disabled='box_job' in ss)
+    if start:
+        with st.status('Starting…', expanded=False) as status:
+            rule_json = model_or_stop(status)
+            job = BoxJob(ss.box, loader['ens'], rule_json, files, source['files'], target_id, node.name, score_cache(),
+                         model_signature(rule_json), os.path.join(SESSION, 'thumbs', uuid.uuid4().hex[:8]),
+                         loader['train_md5'], float(config.get('VIDEO_EVERY_SEC')), int(config.get('VIDEO_MAX_FRAMES')),
+                         tz=config.get('TIMEZONE')).start()
+            jobs[key] = job
+            ss.box_job = key
+            ss.pop('result', None)
+
+    if 'box_job' in ss:
+        @st.fragment(run_every=2)
+        def box_progress():
+            job = box_jobs().get(ss.get('box_job'))
+            if job is None:
+                ss.pop('box_job', None)
+                return
+            if job.status == 'running':
+                frac = job.done / max(job.total, 1)
+                left = f' · about {fmt_time(job.seconds_left)} left' if job.seconds_left is not None else ''
+                st.progress(frac, text=f'{job.message} Checked {job.done} of {job.total}{left} · {job.current}')
+                if job.results_id:
+                    st.caption(f'Sorted copies are appearing in Box as they are made: '
+                               f'[{job.results_name}]({job.results_url})')
+                if st.button('⏹️ Stop sorting'):
+                    job.cancel = True
+            elif job.status == 'done':
+                ss.result = {'df': job.df, 'folder': node.rel, 'key': run_key, 'box_url': job.results_url,
+                             'box_name': job.results_name, 'box_problems': job.copy_problems}
+                ss.pop('box_job', None)
+                st.rerun(scope='app')
             else:
-                st.error('Sorry, the sorting model could not be loaded. Please tell the site administrator.\n\n'
-                         f"`{type(loader['error']).__name__}: {loader['error']}`")
-            st.stop()
-        rule_json = loader['rule']
-        bar = st.progress(0.0, text='Starting…')
+                (st.warning if job.status == 'cancelled' else st.error)(
+                    job.message if job.status == 'cancelled' else f'Sorting stopped: {job.error}')
+                if job.results_id:
+                    st.markdown(f'Partial results: [{job.results_name}]({job.results_url})')
+                ss.pop('box_job', None)
+        box_progress()
+else:
+    st.markdown(f'Ready to check **{describe(n_img, len(files) - n_img)}**. This takes about **{fmt_time(wait)}**. '
+                'Keep this page open while it works (you can use other tabs).')
+    start = st.button('🔍 Sort my photos', type='primary', width='stretch')
+    if start:
+        with st.status('Sorting your photos…', expanded=True) as status:
+            rule_json = model_or_stop(status)
+            bar = st.progress(0.0, text='Starting…')
 
-        def progress(done, total, name, left):
-            bar.progress(done / total, text=f'Checked {done} of {total} · about {fmt_time(left)} left · {name}')
+            def progress(done, total, name, left):
+                bar.progress(done / total, text=f'Checked {done} of {total} · about {fmt_time(left)} left · {name}')
 
-        thumbs = os.path.join(SESSION, 'thumbs', uuid.uuid4().hex[:8])
-        df = run_folder(loader['ens'], rule_json['rule'], files, score_cache(), model_signature(rule_json), thumbs,
-                        float(config.get('VIDEO_EVERY_SEC')), int(config.get('VIDEO_MAX_FRAMES')), progress)
-        ss.result = {'df': add_outcomes(df, loader['train_md5']), 'folder': node.rel, 'key': run_key}
-        status.update(label=f'Done! Checked {plural(len(df), "file")}.', state='complete', expanded=False)
+            thumbs = os.path.join(SESSION, 'thumbs', uuid.uuid4().hex[:8])
+            df = run_folder(loader['ens'], rule_json['rule'], files, score_cache(), model_signature(rule_json), thumbs,
+                            float(config.get('VIDEO_EVERY_SEC')), int(config.get('VIDEO_MAX_FRAMES')), progress)
+            ss.result = {'df': add_outcomes(df, loader['train_md5']), 'folder': node.rel, 'key': run_key}
+            status.update(label=f'Done! Checked {plural(len(df), "file")}.', state='complete', expanded=False)
 
 # ---------------------------------------------------------------- 3. Results
 res = ss.get('result')
@@ -364,17 +561,31 @@ cols[2].metric('⬜ Empty', counts.get('Empty', 0), border=True)
 if counts.get('Could not read'):
     cols[3].metric('⚠️ Could not read', counts['Could not read'], border=True)
 
-st.subheader('Download')
-include_empty = st.checkbox('Include the Empty photos in the download', value=True)
-zip_name = f"sorted_{res['folder'].split('/')[-1].replace(' ', '_')}.zip"
-st.download_button('⬇️ Download all photos sorted into folders (.zip)',
-                   data=lambda: build_zip(df, include_empty), file_name=zip_name, mime='application/zip',
-                   type='primary', width='stretch', on_click='ignore')
-st.download_button('⬇️ Download the list only (spreadsheet)', data=results_csv(df), file_name='results.csv',
-                   mime='text/csv', on_click='ignore')
-st.caption('The zip has the folders **1_bird**, **2_unsure_please_check** and **3_empty**, plus a spreadsheet '
-           'with every file\'s result.' + (' Because your photos had true labels, it also has an '
-                                           '**accuracy_check** folder with TP, TN, FP and FN.' if (df['group'] != '').any() else ''))
+if res.get('box_url'):
+    st.subheader('Saved in Box')
+    st.link_button(f"📦 Open {res['box_name']} in Box", res['box_url'], type='primary', width='stretch')
+    st.caption('It has the folders **1_bird**, **2_unsure_please_check** and **3_empty** with copies of the photos, '
+               'and **results.csv** with every file\'s result and a link to the original.'
+               + (' Because the photos had true labels, it also has **accuracy_check** (TP, TN, FP, FN), '
+                  '**accuracy.txt** and **confusion_matrix.png**.' if (df['group'] != '').any() else '')
+               + ' The original photos were not moved or changed.')
+    if res.get('box_problems'):
+        st.warning(f"{plural(len(res['box_problems']), 'copy', 'copies')} could not be made in Box: "
+                   + '; '.join(res['box_problems'][:5]))
+    st.download_button('⬇️ Download the results spreadsheet', data=results_csv(df), file_name='results.csv',
+                       mime='text/csv', on_click='ignore')
+else:
+    st.subheader('Download')
+    include_empty = st.checkbox('Include the Empty photos in the download', value=True)
+    zip_name = f"sorted_{res['folder'].split('/')[-1].replace(' ', '_')}.zip"
+    st.download_button('⬇️ Download all photos sorted into folders (.zip)',
+                       data=lambda: build_zip(df, include_empty), file_name=zip_name, mime='application/zip',
+                       type='primary', width='stretch', on_click='ignore')
+    st.download_button('⬇️ Download the list only (spreadsheet)', data=results_csv(df), file_name='results.csv',
+                       mime='text/csv', on_click='ignore')
+    st.caption('The zip has the folders **1_bird**, **2_unsure_please_check** and **3_empty**, plus a spreadsheet '
+               'with every file\'s result.' + (' Because your photos had true labels, it also has an '
+                                               '**accuracy_check** folder with TP, TN, FP and FN.' if (df['group'] != '').any() else ''))
 
 st.subheader('Look through the photos')
 pile_tabs = [p for p in ('Unsure', 'Bird', 'Empty', 'Could not read') if counts.get(p) or p != 'Could not read']
