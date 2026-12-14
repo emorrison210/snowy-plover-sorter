@@ -224,3 +224,42 @@ def test_job_permission_error_and_cancel(tmp_path):
     job.thread.join(60)
     assert job.status == 'cancelled' and job.done < len(files)
     assert all(os.path.getsize(p) == 0 for p in m['files'])
+
+
+def test_box_waiting_overlaps_with_scoring(tmp_path):
+    """Downloads run ahead and copies run in parallel, so Box's waiting hides behind the model's work."""
+    fb, top, lc = labeled_box()
+    c = client_for(fb)
+    m = mirror_folder(c, lc, str(tmp_path / 'mirror'))
+    files = files_from_subfolders(m['root'], 'empty', 'non_empty')
+    calls = {'n': 0}
+
+    def slow_model(x):
+        calls['n'] += 1
+        time.sleep(0.1)
+        return brightness_fn(x)
+    fb.latency = 0.15
+    n0 = len(fb.calls)
+    job = BoxJob(c, Ensemble([slow_model, slow_model], CFG), RULE_JSON, files, m['files'], lc, 'LC_34',
+                 ScoreCache(str(tmp_path / 'c.json')), 'sig', str(tmp_path / 'th'))
+    t0 = time.time()
+    job.start()
+    job.thread.join(300)
+    elapsed = time.time() - t0
+    assert job.status == 'done', job.error
+    one_at_a_time = (len(fb.calls) - n0) * fb.latency + calls['n'] * 0.1
+    print(f'{elapsed:.1f} s with overlap vs at least {one_at_a_time:.1f} s one step at a time')
+    assert elapsed < 0.75 * one_at_a_time
+    res = fb.path(lc, job.results_name)
+    copied = sum(len(fb.children(fb.path(res['id'], p)['id'])) for p in ('1_bird', '2_unsure_please_check', '3_empty'))
+    assert copied == len(files)                                   # every copy finished before "done"
+
+
+def test_copy_permission_error_stops_the_job(tmp_path):
+    fb, top, lc = labeled_box()
+    c = client_for(fb)
+    fb.deny_copy = True
+    job, m = run_job(fb, c, lc, tmp_path)
+    assert job.status == 'error' and 'permission' in job.error
+    assert job.done < len(m['files'])                             # stopped early, not after every file
+    assert all(os.path.getsize(p) == 0 for p in m['files'])       # no photos left on the server

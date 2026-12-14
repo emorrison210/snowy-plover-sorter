@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 import time
 import traceback
 from datetime import datetime
@@ -100,6 +101,8 @@ class BoxJob:
         self.started = time.time()
         self.thread = None
         self._dest, self._used = {}, {}
+        self._copies, self._fatal = [], None
+        self._copy_pool = None
 
     # -- page side -----------------------------------------------------------
     def start(self):
@@ -142,16 +145,25 @@ class BoxJob:
             acc = self._folder('accuracy_check', self.results_id, 'accuracy_check')
             targets.append((f'acc/{group}', self._folder(f'acc/{group}', acc, group)))
         for key, folder_id in targets:
-            name = _unique(row['name'], self._used[key])
-            try:
-                self.client.copy(fid, folder_id, name)
-            except BoxError as e:
-                if e.status in (401, 403) or e.code == 'storage_limit_exceeded':
-                    raise
-                self.copy_problems.append(f"{row['rel']}: {friendly(e)}")
+            name = _unique(row['name'], self._used[key])          # names are chosen here, in order
+            self._copies.append(self._copy_pool.submit(self._copy_one, fid, folder_id, name, row['rel']))
+
+    def _copy_one(self, fid, folder_id, name, rel):
+        """Runs in the background (several at a time), so copying overlaps with scoring."""
+        if self._fatal:
+            return
+        try:
+            self.client.copy(fid, folder_id, name)
+        except BoxError as e:
+            if e.status in (401, 403) or e.code == 'storage_limit_exceeded':
+                self._fatal = self._fatal or e
+            else:
+                self.copy_problems.append(f'{rel}: {friendly(e)}')
 
     def _progress(self, done, total, name, left):
         self.done, self.seconds_left = done, left
+        if self._fatal:
+            raise self._fatal
         if self.cancel:
             raise _Cancelled()
 
@@ -166,9 +178,14 @@ class BoxJob:
                 for g in ('TP', 'TN', 'FP', 'FN'):
                     self._folder(f'acc/{g}', acc, g)
             self.message = 'Sorting…'
+            self._copy_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='box-copy')
             df = run_folder(self.ens, self.rule_json['rule'], self.files, self.cache, self.sig, self.thumbs,
                             self.every_sec, self.max_frames, self._progress,
                             fetch=self._fetch, release=self._release, on_row=self._copy)
+            self.message = 'Finishing the copies in Box…'
+            wait(self._copies)
+            if self._fatal:
+                raise self._fatal
             df = add_outcomes(df, self.train_md5)
             df['box_link'] = [FILE_LINK.format(self.box_ids[p]) for p in df['path']]
             self.message = 'Saving the results spreadsheet to Box…'
@@ -194,6 +211,8 @@ class BoxJob:
             traceback.print_exc()
             self.status, self.error = 'error', f'{type(e).__name__}: {e}'
         finally:
+            if self._copy_pool:
+                self._copy_pool.shutdown(wait=True, cancel_futures=self.status != 'running')
             for f in self.files:
                 self._release(f)
 

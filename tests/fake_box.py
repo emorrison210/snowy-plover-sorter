@@ -5,6 +5,7 @@ create), file download, copy, and small uploads (new file / new version), with B
 Faults can be injected: `fail_next` (status codes to return once), expiring tokens, read-only folders.
 """
 import itertools
+import time
 import json
 import re
 import urllib.parse
@@ -39,6 +40,8 @@ class FakeBox:
         self.readonly = set()
         self.fail_next = []                # e.g. [429, 500]: returned for the next API calls (not token calls)
         self.calls = []
+        self.latency = 0.0                 # seconds each API call takes, like a real network round trip
+        self.deny_copy = False
         self.user = {'type': 'user', 'id': '777', 'name': 'Staff Member', 'login': 'staff@example.org'}
 
     # -- building a tree -----------------------------------------------------
@@ -77,6 +80,8 @@ class FakeBox:
     def request(self, method, url, headers=None, params=None, json=None, data=None, files=None, timeout=None,
                 stream=False, allow_redirects=True):
         self.calls.append((method, url))
+        if self.latency:
+            time.sleep(self.latency)
         u = urllib.parse.urlparse(url)
         if u.path == '/oauth2/token':
             return self._token(data)
@@ -169,7 +174,7 @@ class FakeBox:
         return Resp(201, {'type': 'folder', 'id': self.add_folder(parent, name), 'name': name})
 
     def _copy(self, src, parent, name):
-        if parent in self.readonly or self._under_readonly(parent):
+        if self.deny_copy or parent in self.readonly or self._under_readonly(parent):
             return Resp(403, {'code': 'access_denied_insufficient_permissions', 'message': 'Access denied'})
         name = name or self.items[src]['name']
         if self.child(parent, name):

@@ -53,19 +53,43 @@ def estimate_seconds(files, sec_per_photo=2.0, sec_per_video=30.0):
 
 
 def run_folder(ens, rule, files, cache: ScoreCache, sig, thumbs_dir, every_sec=1.0, max_frames=120, progress=None,
-               fetch=None, release=None, on_row=None):
+               fetch=None, release=None, on_row=None, prefetch=3):
     """Score every MediaFile with `rule` (the "rule" dict of rule.json).
 
     progress(done, total, name, seconds_left) is called after every file.
     For files that live elsewhere (Box): fetch(f) puts the file at f.path before it is scored, on_row(row) is
     called with each finished row (it may raise to stop the run), and release(f) frees the local copy after.
+    fetch runs in the background for the next `prefetch` files, so downloading overlaps with scoring.
     """
+    from concurrent.futures import ThreadPoolExecutor
     rows, t0 = [], time.time()
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='fetch') if fetch else None
+    pending = {}
+
+    def ahead(i):
+        for j in range(i, min(i + prefetch + 1, len(files))):
+            if j not in pending:
+                pending[j] = pool.submit(fetch, files[j])
+    try:
+        return _run(ens, rule, files, cache, sig, thumbs_dir, every_sec, max_frames, progress, release, on_row,
+                    pool, pending, ahead, rows, t0)
+    finally:
+        if pool:
+            pool.shutdown(wait=True, cancel_futures=True)
+            if release:                      # files downloaded ahead but never scored (run stopped early)
+                for j in pending:
+                    if j >= len(rows):
+                        release(files[j])
+
+
+def _run(ens, rule, files, cache, sig, thumbs_dir, every_sec, max_frames, progress, release, on_row,
+         pool, pending, ahead, rows, t0):
     for n, f in enumerate(files, 1):
         err, res, md5 = '', None, ''
         try:
-            if fetch:
-                fetch(f)
+            if pool:
+                ahead(n - 1)
+                pending[n - 1].result()      # this file is on the server now (or its download failed)
             md5 = file_md5(f.path)
             vopts = f'{every_sec}:{max_frames}' if f.media == 'video' else ''
             key = cache.key(sig, md5, '', f.media, vopts)
